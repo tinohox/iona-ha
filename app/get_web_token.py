@@ -11,9 +11,9 @@ import requests
 import urllib3
 
 try:  # als Paket (Home Assistant)
-    from .fetch_utils import write_env_atomic
+    from .fetch_utils import client_headers, write_env_atomic
 except ImportError:  # direkter Aufruf: python app/get_web_token.py
-    from fetch_utils import write_env_atomic  # type: ignore[no-redef]
+    from fetch_utils import client_headers, write_env_atomic  # type: ignore[no-redef]
 
 # Nur die Warnung des Fallback-Requests unterdrücken (siehe _post_auth)
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -35,7 +35,7 @@ def _post_auth(data: dict) -> requests.Response:
     Bestandsinstallationen funktionsfähig, ohne die Prüfung generell
     abzuschalten.
     """
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", **client_headers()}
     try:
         return requests.post(AUTH_URL, headers=headers, json=data, timeout=15)
     except requests.exceptions.SSLError as err:

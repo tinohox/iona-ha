@@ -34,6 +34,37 @@ _LOGGER = logging.getLogger(__name__)
 # den Langzeitstatistiken – deshalb dürfen diese Werte nie sinken.
 CUMULATIVE_KEYS = ("Gesamtverbrauch", "Gesamteinspeisung")
 
+
+_MANIFEST = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "manifest.json"
+)
+
+
+def _integration_version() -> str:
+    """Version aus manifest.json – einzige Quelle, damit nichts auseinanderläuft."""
+    try:
+        with open(_MANIFEST, "r", encoding="utf-8") as fh:
+            return str(json.load(fh)["version"])
+    except (OSError, ValueError, KeyError) as err:
+        _LOGGER.warning("Version aus manifest.json nicht lesbar: %s", err)
+        return "unbekannt"
+
+
+# Kennung aller Cloud-Anfragen – bewusst eine Konstante ohne Versionsnummer.
+# Der Bot-Schutz vor der Anmelde-API erkennt die Integration an genau diesem
+# String wieder; würde er der Release-Version folgen, wäre die Anmeldung nach
+# jedem Update erneut blockiert. Deshalb ist er eingefroren und darf nur in
+# Absprache mit dem Betreiber geändert werden – auch nicht "nur" auf die
+# aktuelle Versionsnummer. Die echte Version reist in X-Client-Version mit.
+USER_AGENT = "iona-ha/2.3.6"
+CLIENT_VERSION = _integration_version()
+
+
+def client_headers() -> dict:
+    """Kennung der Integration für jede Anfrage an iONA/enviaM."""
+    return {"User-Agent": USER_AGENT, "X-Client-Version": CLIENT_VERSION}
+
+
 # Fehlerursachen eines Abrufs. Sie landen in FetchResult.error, weil der
 # DataManager daraus den Benachrichtigungstext wählt: Bei einem 401 ist
 # "Box nicht erreichbar – prüfe Strom, Netzwerk und IP" in jedem Satz falsch

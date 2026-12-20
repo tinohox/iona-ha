@@ -9,9 +9,9 @@ import logging
 import requests
 
 try:  # als Paket (Home Assistant)
-    from .fetch_utils import write_env_atomic
+    from .fetch_utils import client_headers, write_env_atomic
 except ImportError:  # direkter Aufruf: python app/get_lan_token.py
-    from fetch_utils import write_env_atomic  # type: ignore[no-redef]
+    from fetch_utils import client_headers, write_env_atomic  # type: ignore[no-redef]
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,7 +51,10 @@ def run() -> bool:
         _LOGGER.error("ACCESS_TOKEN nicht in WebToken.env gesetzt")
         return False
 
-    headers = {"authorization": f"Bearer {access_token}"}
+    headers = {
+        "authorization": f"Bearer {access_token}",
+        **client_headers(),
+    }
 
     try:
         response = requests.get(LAN_TOKEN_URL, headers=headers, timeout=15)

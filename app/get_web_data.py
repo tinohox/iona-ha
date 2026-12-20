@@ -19,6 +19,7 @@ from tinydb import TinyDB, Query
 
 try:  # als Paket (Home Assistant)
     from .fetch_utils import (
+        client_headers,
         AtomicJSONStorage,
         FetchResult,
         newest,
@@ -28,6 +29,7 @@ try:  # als Paket (Home Assistant)
     )
 except ImportError:  # direkter Aufruf: python app/get_web_data.py
     from fetch_utils import (  # type: ignore[no-redef]
+        client_headers,
         AtomicJSONStorage,
         FetchResult,
         newest,
@@ -115,6 +117,7 @@ def run(lan_alive: bool = False, lan_has_power: bool = True) -> FetchResult:
     headers = {
         "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
+        **client_headers(),
     }
 
     try:
