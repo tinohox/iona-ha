@@ -49,12 +49,14 @@ MAX_METER_MEASUREMENT_AGE = 600
 MAX_LAN_SILENCE_MIN = 60
 LAN_SILENCE_FACTOR = 6
 
-# So lange muss die Box ohne Leistungswert antworten (power.now.value fehlt
-# oder ist 0), bevor die Cloud die Momentanleistung übernimmt. Nicht sofort:
-# Bei PV-Anlagen kann die Nettoleistung für einen Moment tatsächlich 0 sein,
-# und ein minutenalter Cloud-Wert soll keinen Live-Wert verdrängen. Im
-# Speicher gemessen, nicht über Momentanleistung_timestamp – der steht bei
-# konstanter Last genauso.
+# So lange muss die Box ohne Leistungswert antworten, bevor die Cloud die
+# Momentanleistung übernimmt. Gemeint ist: `power.now.value` fehlt, oder die
+# Box meldet 0 W, während der Zähler weiterzählt – eine 0 bei stehendem
+# Importregister ist dagegen ein gültiger Messwert und löst das hier nicht aus
+# (siehe `_import_load_watt` in app/get_lan_data.py). Nicht sofort, weil ein
+# minutenalter Cloud-Wert keinen Live-Wert verdrängen soll. Im Speicher
+# gemessen, nicht über Momentanleistung_timestamp – der steht bei konstanter
+# Last genauso.
 MAX_POWER_MISSING_AGE = 300
 
 # So lange darf die Box ohne neue Messwerte antworten, bevor der Zustand

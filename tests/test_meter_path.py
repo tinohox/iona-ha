@@ -971,6 +971,158 @@ def test_datamanager_accept_meter():
         sys.modules.pop("iona.app.get_lan_data", None)
 
 
+# --------------------------------------------------------------------------
+#  Teil J – 0 W ist ein Messwert, wenn kein Strom fließt (Issue #6, Tom)
+# --------------------------------------------------------------------------
+
+def test_zero_power_with_idle_meter():
+    section("J · PV deckt alles: 0 W wird geschrieben, keine Fehlmeldung")
+    import get_lan_data
+    setup_modules()
+
+    # Vorlauf: Haus bezieht 1200 W aus dem Netz.
+    BOX["payload"] = box_payload(EPOCH, 1200, 18_504_718, 482_456)
+    get_lan_data.run()
+    check("Bezug: Leistung geschrieben", entry()["Momentanleistung"], 1200)
+
+    # PV und Speicher übernehmen: Box meldet 0 W, das Importregister steht.
+    # Direkt im Moment des Wechsels ist der Zählerstand noch frisch – die 0
+    # bleibt so lange draußen, wie eine Last über 50 W noch möglich wäre.
+    BOX["payload"] = box_payload(EPOCH + 30, 0, 18_504_718, 482_456)
+    r = get_lan_data.run()
+    check("Übergang: 0 W noch nicht übernommen", entry()["Momentanleistung"], 1200)
+    check("Übergang: gilt als fehlend", r.power_missing, True)
+
+    # Nach 72 s steht fest: unter 50 W. Jetzt ist die 0 ein Messwert.
+    BOX["payload"] = box_payload(EPOCH + 80, 0, 18_504_718, 482_456)
+    r = get_lan_data.run()
+    check("Autarkbetrieb: 0 W übernommen", entry()["Momentanleistung"], 0)
+    check("Autarkbetrieb: nicht als fehlend gemeldet", r.power_missing, False)
+    check("0 W steht in written", "Momentanleistung" in r.written, True)
+    check("Zählerstand unberührt", entry()["Gesamtverbrauch"], 18504.718)
+    check("Datenquelle bleibt LAN", entry()["source"], "LAN")
+
+    # Weiter autark: unveränderte 0 schreibt nichts, meldet aber auch nichts.
+    BOX["payload"] = box_payload(EPOCH + 200, 0, 18_504_718, 482_456)
+    r = get_lan_data.run()
+    check("gleiche 0 schreibt nichts", r.updated, False)
+    check("gleiche 0 bleibt gültig", r.power_missing, False)
+    check("Wert weiterhin 0", entry()["Momentanleistung"], 0)
+
+    # PV-Überschuss: Einspeisung läuft, Bezug steht – 0 W bleibt gültig.
+    BOX["payload"] = box_payload(EPOCH + 300, 0, 18_504_718, 482_912)
+    r = get_lan_data.run()
+    check("Einspeisung läuft: 0 W bleibt gültig", r.power_missing, False)
+    check("Einspeisung geschrieben", entry()["Gesamteinspeisung"], 482.912)
+
+    # Netzbezug kehrt zurück.
+    BOX["payload"] = box_payload(EPOCH + 400, 640, 18_504_740, 482_912)
+    r = get_lan_data.run()
+    check("Bezug zurück: Leistung übernommen", entry()["Momentanleistung"], 640)
+    check("Bezug zurück: nichts fehlt", r.power_missing, False)
+
+
+def test_zero_power_with_running_meter():
+    section("J · Zähler läuft trotz 0 W: bleibt ein Fehler (Issue #2 bleibt gefixt)")
+    import get_lan_data
+    setup_modules()
+
+    # Svens Box: Register klettert mit ~200 W, Leistung meldet 0.
+    BOX["payload"] = box_payload(EPOCH, 0, 21_475_795, 0)
+    r = get_lan_data.run()
+    check("erster Abruf: 0 verworfen (kein Vergleichswert)", r.power_missing, True)
+    check("kein Leistungs-Key angelegt", "Momentanleistung" in entry(), False)
+
+    # 17 Wh in 316 s ≈ 194 W – gemessen an der realen Box.
+    BOX["payload"] = box_payload(EPOCH + 316, 0, 21_475_812, 0)
+    r = get_lan_data.run()
+    check("laufender Zähler: 0 bleibt verworfen", r.power_missing, True)
+    check("weiterhin kein Leistungswert", "Momentanleistung" in entry(), False)
+
+    # Auch der schnelle Takt der echten Abfrage (alle 5 s) entlastet nicht:
+    # zwischen zwei Wattstunden liegen bei 194 W nur ~19 s.
+    for offset in (321, 326, 331):
+        BOX["payload"] = box_payload(EPOCH + offset, 0, 21_475_812, 0)
+        r = get_lan_data.run()
+    check("5-s-Takt entlastet nicht", r.power_missing, True)
+
+    # Grenzfall direkt an der Schwelle: 1 Wh in 60 s = 60 W → noch zu viel.
+    setup_modules()
+    BOX["payload"] = box_payload(EPOCH, 500, 10_000_000, 0)
+    get_lan_data.run()
+    BOX["payload"] = box_payload(EPOCH + 60, 0, 10_000_001, 0)
+    r = get_lan_data.run()
+    check("60 W: 0 verworfen", r.power_missing, True)
+
+    # 1 Wh in 120 s = 30 W → Bagatelle, die 0 gilt.
+    setup_modules()
+    BOX["payload"] = box_payload(EPOCH, 500, 10_000_000, 0)
+    get_lan_data.run()
+    BOX["payload"] = box_payload(EPOCH + 120, 0, 10_000_001, 0)
+    r = get_lan_data.run()
+    check("30 W: 0 übernommen", r.power_missing, False)
+    check("30 W: Wert ist 0", entry()["Momentanleistung"], 0)
+
+
+def test_import_load_watt():
+    section("J · Lastabschätzung aus der Registerbewegung")
+    from get_lan_data import _import_load_watt
+
+    def e(value, ts):
+        return {"Gesamtverbrauch": value, "Gesamtverbrauch_timestamp": ts}
+
+    t0 = datetime(2026, 12, 31, 12, 0, 0, tzinfo=TZ).isoformat()
+    t60 = datetime(2026, 12, 31, 12, 1, 0, tzinfo=TZ).isoformat()
+    t120 = datetime(2026, 12, 31, 12, 2, 0, tzinfo=TZ).isoformat()
+
+    check("1 Wh in 60 s = 60 W",
+          round(_import_load_watt(e(100.0, t0), 100.001, t60)), 60)
+    check("Stillstand 60 s → höchstens 60 W",
+          round(_import_load_watt(e(100.0, t0), 100.0, t60)), 60)
+    check("Stillstand 120 s → höchstens 30 W",
+          round(_import_load_watt(e(100.0, t0), 100.0, t120)), 30)
+    check("kein gespeicherter Zählerstand → unbeurteilbar",
+          _import_load_watt({}, 100.0, t60), None)
+    check("Box ohne Zählerstand → unbeurteilbar",
+          _import_load_watt(e(100.0, t0), None, t60), None)
+    check("kein Zeitstempel → unbeurteilbar",
+          _import_load_watt(e(100.0, None), 100.0, t60), None)
+    check("Zeitstempel rückwärts → unbeurteilbar",
+          _import_load_watt(e(100.0, t60), 100.0, t0), None)
+    check("gleicher Zeitstempel → unbeurteilbar",
+          _import_load_watt(e(100.0, t0), 100.0, t0), None)
+    check("gemischte Zeitzonen → unbeurteilbar",
+          _import_load_watt(e(100.0, "2026-12-31T12:00:00"), 100.0, t60), None)
+    check("gesunkener Zählerstand wie Stillstand",
+          round(_import_load_watt(e(100.0, t0), 99.0, t60)), 60)
+
+
+def test_zero_power_datamanager():
+    section("J · DataManager: gültige 0 W löst keine Meldung und keinen Cloud-Abruf aus")
+    _stub_homeassistant()
+    import asyncio
+    pkg = types.ModuleType("iona")
+    pkg.__path__ = [REPO]
+    sys.modules["iona"] = pkg
+    import iona.data_manager as dm
+    from fetch_utils import FetchResult
+
+    notes = {"created": [], "dismissed": []}
+    dm.pn_create = lambda hass, msg, title="", notification_id="": notes["created"].append(notification_id)
+    dm.pn_dismiss = lambda hass, nid: notes["dismissed"].append(nid)
+
+    mgr = _manager(dm)
+
+    # Box liefert eine gültige 0 → power_missing bleibt False, also kein
+    # Karenz-Zähler, keine Meldung, kein Zustandswechsel.
+    for _ in range(5):
+        missing = mgr._track_lan_power(FetchResult(True, power_missing=False).power_missing)
+    check("gültige 0: nicht als fehlend geführt", missing, False)
+    check("gültige 0: keine Meldung", notes["created"], [])
+    check("gültige 0: keine Karenz gestartet", mgr._lan_power_missing_since, None)
+    return asyncio and None
+
+
 def main():
     test_value_guard()
     test_no_key_ever_removed()
@@ -992,6 +1144,10 @@ def main():
     test_datamanager_power_missing()
     test_accept_decrease()
     test_datamanager_accept_meter()
+    test_import_load_watt()
+    test_zero_power_with_idle_meter()
+    test_zero_power_with_running_meter()
+    test_zero_power_datamanager()
 
     print()
     if _FAILS:

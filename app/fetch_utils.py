@@ -110,12 +110,17 @@ class FetchResult:
     # Die abgelehnten Rückgänge im Einzelnen, `key → (gespeichert, Box)`.
     # Der Options-Flow zeigt sie vor einer manuellen Übernahme an.
     rejected_values: dict = field(default_factory=dict)
-    # True, wenn die Box geantwortet hat, aber keinen Leistungswert lieferte
-    # (`power.now.value` fehlt oder ist 0). Gemessen an einer realen Box:
-    # sie meldet 0 W, während ihr Importregister mit ~200 W weiterläuft –
-    # die 0 ist dort "kein Wert", keine Messung. Ohne dieses Signal kann die
-    # Cloud nie einspringen, denn sie darf die Momentanleistung nur
-    # schreiben, wenn sie über LAN wirklich nicht kommt.
+    # True, wenn die Box geantwortet hat, aber keinen Leistungswert lieferte:
+    # `power.now.value` fehlt, oder sie meldet 0 W, obwohl gleichzeitig Strom
+    # über den Zähler fließt. Gemessen an einer realen Box: Sie meldet 0 W,
+    # während ihr Importregister mit ~200 W weiterläuft – die 0 ist dort "kein
+    # Wert", keine Messung. Ohne dieses Signal kann die Cloud nie einspringen,
+    # denn sie darf die Momentanleistung nur schreiben, wenn sie über LAN
+    # wirklich nicht kommt.
+    # Steht das Importregister dagegen still, ist die 0 ein gültiger Messwert
+    # und wird geschrieben (Issue #6: PV und Speicher decken das Haus
+    # vollständig). Die Unterscheidung trifft `_import_load_watt` in
+    # get_lan_data.
     power_missing: bool = False
     # Welche Messwerte dieser Abruf tatsächlich geschrieben hat. `updated`
     # allein reicht dem DataManager nicht: Schreibt die Cloud nur die

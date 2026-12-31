@@ -23,6 +23,7 @@ try:  # als Paket (Home Assistant)
         ERR_UNREACHABLE,
         FetchResult,
         newest,
+        parse_ts,
         quarantine_corrupt_db,
         ts_allows_update,
         value_allows_update,
@@ -36,6 +37,7 @@ except ImportError:  # direkter Aufruf: python app/get_lan_data.py
         ERR_UNREACHABLE,
         FetchResult,
         newest,
+        parse_ts,
         quarantine_corrupt_db,
         ts_allows_update,
         value_allows_update,
@@ -51,6 +53,13 @@ DB_PATH = os.path.join(DATA_DIR, "meter_db.json")
 TZ_LOCAL = ZoneInfo("Europe/Berlin")
 
 SOURCE = "LAN"
+
+# Unterhalb dieser Last gilt das Importregister als stehend. Nur dann ist eine
+# gemeldete Momentanleistung von 0 W glaubwürdig (Issue #6: PV und Speicher
+# decken das Haus vollständig, am Netzanschluss fließt wirklich nichts).
+# Die Register zählen in ganzen Wattstunden – bei 50 W dauert eine Wattstunde
+# 72 Sekunden, so lange braucht der Nachweis "Register steht" mindestens.
+_IMPORT_IDLE_WATT = 50
 
 
 def _read_env(filename: str) -> dict:
@@ -99,16 +108,67 @@ def _fetch_data(url: str, access_token: str) -> tuple[dict | None, str | None]:
 def _parse_power(raw_value: int | None) -> int | None:
     """Momentanleistung korrigieren (Überlauf-Werte).
 
-    0 bedeutet "kein Wert", nicht "0 W": Eine reale Box meldete dauerhaft 0,
-    während ihr Importregister mit ~200 W weiterlief (Issue #2). Der Wert
-    wird verworfen und über `FetchResult.power_missing` gemeldet, damit der
-    DataManager die Cloud einspringen lassen kann.
+    Eine gemeldete 0 wird hier ausdrücklich **nicht** verworfen: Ob sie "kein
+    Wert" oder "wirklich 0 W" bedeutet, hängt davon ab, ob gleichzeitig Strom
+    über den Zähler fließt. Diese Frage beantwortet `_import_load_watt()` in
+    `run()`, wo der gespeicherte Zählerstand zum Vergleich bereitsteht.
     """
-    if raw_value is None or raw_value == 0:
+    if raw_value is None:
         return None
     if raw_value > 9_000_000:
         return raw_value - 16_777_216
     return raw_value
+
+
+def _import_load_watt(entry: dict, new_value, new_ts) -> float | None:
+    """Welche Last belegt das Importregister seit seiner letzten Änderung (W)?
+
+    Zwei Fälle, beide aus den bereits gespeicherten Werten ableitbar:
+
+    - **Das Register ist gestiegen.** Dann ergibt der Zuwachs geteilt durch die
+      Zeit seit der letzten Änderung die tatsächlich geflossene Leistung.
+    - **Das Register steht.** Dann liefert die noch ausstehende Wattstunde eine
+      **Obergrenze**: Wer nach 72 Sekunden noch keine volle Wattstunde gezählt
+      hat, zieht weniger als 50 W.
+
+    Verglichen werden ausschließlich die Zeitstempel der Box, nie die lokale
+    Uhr: Beide stammen aus derselben Quelle, ein Uhrversatz zwischen Box und
+    Home Assistant kann das Ergebnis damit nicht verfälschen.
+
+    Nur `Gesamtverbrauch` wird ausgewertet. Nicht `Gesamteinspeisung`: Bei
+    PV-Überschuss läuft das Exportregister, während am Bezug tatsächlich
+    nichts anliegt – genau die Anlage, um die es hier geht, fiele sonst wieder
+    durch.
+
+    None = nicht beurteilbar (kein gespeicherter Zählerstand, keine
+    vergleichbaren Zeitstempel). Der Aufrufer wertet das wie "Register läuft"
+    und verwirft die 0 – das entspricht dem geprüften Verhalten aus 2.3.4 und
+    verfälscht im Zweifel keinen Messwert.
+    """
+    old_value = entry.get("Gesamtverbrauch")
+    if old_value is None or new_value is None:
+        return None
+
+    old_dt = parse_ts(entry.get("Gesamtverbrauch_timestamp"))
+    new_dt = parse_ts(new_ts)
+    if old_dt is None or new_dt is None:
+        return None
+    if (old_dt.tzinfo is None) != (new_dt.tzinfo is None):
+        return None
+
+    seconds = (new_dt - old_dt).total_seconds()
+    if seconds <= 0:
+        return None
+
+    try:
+        delta_wh = (float(new_value) - float(old_value)) * 1000
+    except (TypeError, ValueError):
+        return None
+
+    if delta_wh <= 0:
+        # Kein Zuwachs: die ausstehende Wattstunde begrenzt die Last.
+        return 3600.0 / seconds
+    return delta_wh * 3600.0 / seconds
 
 
 def _accept(
@@ -253,6 +313,24 @@ def run(accept_decrease: bool = False) -> FetchResult:
         if result:
             entry = result[0]
 
+            # Eine gemeldete 0 W bewerten, BEVOR der neue Zählerstand
+            # geschrieben wird: Danach trägt die gespeicherte Zeitmarke die
+            # Zeit dieses Laufs, und die Bewegung des Registers wäre nicht
+            # mehr ablesbar.
+            if momentanleistung == 0:
+                last_watt = _import_load_watt(
+                    entry, gesamtverbrauch, gesamtverbrauch_ts
+                )
+                if last_watt is None or last_watt > _IMPORT_IDLE_WATT:
+                    # Der Zähler zählt weiter, die Box meldet trotzdem 0 –
+                    # das ist kein Messwert (Issue #2).
+                    _LOGGER.debug(
+                        "LAN-Daten: 0 W verworfen, Importregister entspricht "
+                        "%s", "unbekannter Last" if last_watt is None
+                        else f"{round(last_watt)} W",
+                    )
+                    momentanleistung = None
+
             if gesamtverbrauch is not None and _accept(
                 "Gesamtverbrauch", entry, gesamtverbrauch, gesamtverbrauch_ts, rejected,
                 accept_decrease,
@@ -285,6 +363,12 @@ def run(accept_decrease: bool = False) -> FetchResult:
                 db.update(entry, Device.device_id == "Stromzaehler")
                 _LOGGER.debug("LAN-Daten: DB aktualisiert (Quelle: LAN)")
         else:
+            # Erster Eintrag: Ohne gespeicherten Zählerstand lässt sich eine
+            # gemeldete 0 nicht gegenprüfen. Sie wird verworfen; ab dem
+            # nächsten Abruf greift die Prüfung oben.
+            if momentanleistung == 0:
+                momentanleistung = None
+
             insert_data = {"device_id": "Stromzaehler", "source": SOURCE}
             if gesamtverbrauch is not None:
                 insert_data.update(
